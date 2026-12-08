@@ -1,0 +1,30 @@
+# PoC image for kuberay#5606: the DaemonSet supervisor plus the unmodified
+# collector it launches once per Ray Pod on the node.
+FROM golang:1.26-bookworm AS builder
+
+ARG GOPROXY=https://proxy.golang.org,direct
+ENV GOPROXY=${GOPROXY}
+WORKDIR /historyserver
+
+COPY go.mod go.mod
+COPY go.sum go.sum
+RUN go mod download
+
+COPY cmd/collector/main.go cmd/collector/main.go
+COPY cmd/collector-daemonset/ cmd/collector-daemonset/
+COPY pkg/collector/ pkg/collector/
+COPY pkg/storage/ pkg/storage/
+COPY pkg/utils/ pkg/utils/
+COPY pkg/eventserver/ pkg/eventserver/
+COPY pkg/compression/ pkg/compression/
+
+RUN CGO_ENABLED=0 GOOS=linux go build -o /out/collector ./cmd/collector/main.go && \
+    CGO_ENABLED=0 GOOS=linux go build -o /out/collector-daemonset ./cmd/collector-daemonset/
+
+# :debug for a shell during experiments. Runs as root: it must read files
+# written by the Ray user (uid 1000) under hostPath and kubelet pod dirs.
+FROM gcr.io/distroless/base-debian12:debug
+WORKDIR /
+COPY --from=builder /out/collector /usr/local/bin/collector
+COPY --from=builder /out/collector-daemonset /usr/local/bin/collector-daemonset
+ENTRYPOINT ["/usr/local/bin/collector-daemonset"]

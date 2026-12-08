@@ -38,7 +38,7 @@ func (r *RayLogHandler) scanSessionLogs(stop <-chan struct{}) {
 // collectActiveSessionLogs re-resolves session_latest on every pass so
 // uploads are attributed to the session that produced them.
 func (r *RayLogHandler) collectActiveSessionLogs(stop <-chan struct{}) {
-	sessionDir, err := filepath.EvalSymlinks(utils.GetRaySessionLatestPath())
+	sessionDir, err := utils.ResolveSessionLatest()
 	if err != nil {
 		logrus.Debugf("Session log scan: session_latest is not resolvable yet: %v", err)
 		return

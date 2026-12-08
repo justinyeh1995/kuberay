@@ -138,8 +138,7 @@ func (r *RayLogHandler) processSessionLatestLogs() {
 	logrus.Info("Processing session_latest logs on shutdown...")
 
 	// Resolve the session_latest symlink to get the real session directory
-	sessionLatestDir := utils.GetRaySessionLatestPath()
-	sessionRealDir, err := filepath.EvalSymlinks(sessionLatestDir)
+	sessionRealDir, err := utils.ResolveSessionLatest()
 	if err != nil {
 		logrus.Errorf("Failed to resolve session_latest symlink: %v", err)
 		return
@@ -158,7 +157,9 @@ func (r *RayLogHandler) processSessionLatestLogs() {
 	nodeID := strings.TrimSpace(r.GetRayNodeName())
 
 	// Process logs in session_latest/logs
-	logsDir := filepath.Join(sessionLatestDir, utils.RAY_SESSIONDIR_LOGDIR_NAME)
+	// Walk the resolved session dir, not session_latest: Ray's absolute symlink
+	// does not resolve when the temp dir is seen through another mount (DaemonSet).
+	logsDir := filepath.Join(sessionRealDir, utils.RAY_SESSIONDIR_LOGDIR_NAME)
 	dirExist := false
 	for range 10 {
 		if _, err := os.Stat(logsDir); os.IsNotExist(err) {
@@ -678,7 +679,7 @@ func (r *RayLogHandler) WatchSessionLatestLoops() {
 
 	// Write the marker for the session that already exists when the collector
 	// starts up; the watcher below only sees sessions created after it.
-	if sessionDir, err := filepath.EvalSymlinks(sessionLatestSymlink); err == nil {
+	if sessionDir, err := utils.ResolveSessionLatest(); err == nil {
 		if err := r.writeSessionMarker(filepath.Base(sessionDir)); err != nil {
 			logrus.Errorf("Failed to write session marker for %s: %v", sessionDir, err)
 		}
@@ -755,7 +756,7 @@ func (r *RayLogHandler) PollActiveSessionChanges() {
 	symlinkPath := filepath.Join(tmpRayRoot, "session_latest")
 
 	var lastResolvedDir string
-	currentActiveDir, err := filepath.EvalSymlinks(symlinkPath)
+	currentActiveDir, err := utils.ResolveSessionLatest()
 	if err == nil && currentActiveDir != "" {
 		if r.SessionDir != "" && currentActiveDir != r.SessionDir {
 			logrus.Infof("PollActiveSessionChanges: detected startup session change from %s to %s. Relocating startup session logs.", r.SessionDir, currentActiveDir)
@@ -783,7 +784,7 @@ func (r *RayLogHandler) PollActiveSessionChanges() {
 			logrus.Info("PollActiveSessionChanges: stopping active session poller")
 			return
 		case <-ticker.C:
-			newResolvedDir, err := filepath.EvalSymlinks(symlinkPath)
+			newResolvedDir, err := utils.ResolveSessionLatest()
 			if err != nil || newResolvedDir == "" {
 				continue
 			}

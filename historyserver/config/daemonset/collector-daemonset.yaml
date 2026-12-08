@@ -1,0 +1,131 @@
+# PoC for kuberay#5606: node-level History Server collector.
+# Set LOG_ACCESS_MODE to "hostpath" (Ray Pods use raycluster-hostpath.yaml)
+# or "emptydir" (Ray Pods use raycluster-emptydir.yaml).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ray-collector
+  labels:
+    # hostPath + hostPort are only allowed at the "privileged" PSA level.
+    pod-security.kubernetes.io/enforce: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: ray-collector
+  namespace: ray-collector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: ray-collector
+rules:
+# Discover Ray Pods on this node and their identity labels / IPs.
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: ray-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: ray-collector
+subjects:
+- kind: ServiceAccount
+  name: ray-collector
+  namespace: ray-collector
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: ray-collector
+  namespace: ray-collector
+spec:
+  selector:
+    matchLabels:
+      app: ray-collector
+  updateStrategy:
+    type: RollingUpdate
+  template:
+    metadata:
+      labels:
+        app: ray-collector
+    spec:
+      serviceAccountName: ray-collector
+      # Give children time for the final log upload + event flush.
+      terminationGracePeriodSeconds: 120
+      tolerations:
+      - operator: Exists
+      containers:
+      - name: collector
+        image: collector-daemonset:poc
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: events
+          containerPort: 8084
+          hostPort: 8084
+          protocol: TCP
+        securityContext:
+          runAsUser: 0
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+            # Read/move/delete files owned by the Ray user (uid 1000).
+            add: ["DAC_OVERRIDE", "FOWNER", "CHOWN"]
+        env:
+        - name: NODE_NAME
+          valueFrom:
+            fieldRef:
+              fieldPath: spec.nodeName
+        - name: LOG_ACCESS_MODE
+          value: hostpath
+        - name: RAY_LOGS_VOLUME_NAME
+          value: ray-logs
+        - name: STORAGE_BACKEND
+          value: s3
+        - name: S3DISABLE_SSL
+          value: "true"
+        - name: AWS_ACCESS_KEY_ID
+          value: rustfsadmin
+        - name: AWS_SECRET_ACCESS_KEY
+          value: rustfsadmin
+        - name: AWS_SESSION_TOKEN
+          value: ""
+        - name: S3_BUCKET
+          value: ray-historyserver
+        - name: S3_ENDPOINT
+          value: rustfs-service.rustfs-dev:9000
+        - name: S3_REGION
+          value: test
+        - name: S3FORCE_PATH_STYLE
+          value: "true"
+        # Shorter than the 5m default so experiments see uploads quickly.
+        - name: RAY_COLLECTOR_LOG_UPLOAD_INTERVAL
+          value: 30s
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 1Gi
+        volumeMounts:
+        # Mode A per-Pod Ray temp dirs + per-Pod event buffers (state/).
+        - name: ray-collector-root
+          mountPath: /var/lib/ray-collector
+        # Mode B: read Ray Pods' emptyDirs through the kubelet's pod dirs.
+        # Writable because the collector moves session logs into prev-logs/.
+        - name: kubelet-pods
+          mountPath: /host/kubelet/pods
+          mountPropagation: HostToContainer
+      volumes:
+      - name: ray-collector-root
+        hostPath:
+          path: /var/lib/ray-collector
+          type: DirectoryOrCreate
+      - name: kubelet-pods
+        hostPath:
+          path: /var/lib/kubelet/pods
+          type: Directory

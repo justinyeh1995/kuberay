@@ -157,11 +157,10 @@ func (r *RayLogHandler) fetchAndStoreEndpoint(cfg endpointFetchConfig) {
 // resolveSessionName waits for the session_latest symlink to appear and resolves
 // the session name from it. It retries with exponential backoff.
 func (r *RayLogHandler) resolveSessionName() (string, error) {
-	sessionLatestDir := utils.GetRaySessionLatestPath()
 	retryInterval := defaultRetryInterval
 
 	for {
-		sessionRealDir, err := filepath.EvalSymlinks(sessionLatestDir)
+		sessionRealDir, err := utils.ResolveSessionLatest()
 		if err == nil {
 			return filepath.Base(sessionRealDir), nil
 		}

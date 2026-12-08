@@ -1,0 +1,95 @@
+# PoC for kuberay#5606. Mode B: Ray logs stay on emptyDir; the DaemonSet reads the kubelet's pod volume dir.
+# No collector sidecar: requires config/daemonset/collector-daemonset.yaml with LOG_ACCESS_MODE=emptydir.
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: raycluster-ds-emptydir
+spec:
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: 0.0.0.0
+      num-cpus: "0"
+    template:
+      spec:
+        containers:
+        - name: ray-head
+          image: rayproject/ray:2.58.0
+          imagePullPolicy: IfNotPresent
+          env:
+          - name: HOST_IP
+            valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          - name: RAY_enable_ray_event
+            value: "true"
+          - name: RAY_enable_core_worker_ray_event_to_aggregator
+            value: "true"
+          # Node-level collector instead of the sidecar's localhost:8084; the path
+          # identifies the sender (Ray events carry no cluster identity, and hostPort
+          # traffic may be SNATed so the source IP is unusable).
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR
+            value: "http://$(HOST_IP):8084/v1/events/$(POD_NAMESPACE)/$(POD_NAME)"
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
+            value: "ALL"
+          resources:
+            limits:
+              cpu: "5"
+              memory: 10G
+            requests:
+              cpu: "50m"
+              memory: 1G
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+        volumes:
+        # Unchanged from the sidecar setup; the DaemonSet reads it via
+        # /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~empty-dir/ray-logs
+        - name: ray-logs
+          emptyDir: {}
+  workerGroupSpecs:
+  - groupName: cpu
+    minReplicas: 1
+    maxReplicas: 10
+    replicas: 1
+    rayStartParams: {}
+    template:
+      spec:
+        containers:
+        - name: ray-worker
+          image: rayproject/ray:2.58.0
+          imagePullPolicy: IfNotPresent
+          env:
+          - name: HOST_IP
+            valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          - name: RAY_enable_ray_event
+            value: "true"
+          - name: RAY_enable_core_worker_ray_event_to_aggregator
+            value: "true"
+          # Node-level collector instead of the sidecar's localhost:8084; the path
+          # identifies the sender (Ray events carry no cluster identity, and hostPort
+          # traffic may be SNATed so the source IP is unusable).
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR
+            value: "http://$(HOST_IP):8084/v1/events/$(POD_NAMESPACE)/$(POD_NAME)"
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
+            value: "ALL"
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2G
+            requests:
+              cpu: "50m"
+              memory: 1G
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+        volumes:
+        # Unchanged from the sidecar setup; the DaemonSet reads it via
+        # /var/lib/kubelet/pods/<uid>/volumes/kubernetes.io~empty-dir/ray-logs
+        - name: ray-logs
+          emptyDir: {}

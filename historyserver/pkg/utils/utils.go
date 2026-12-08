@@ -75,9 +75,28 @@ const (
 	Connector = "_"
 )
 
+// maxUnixSocketPathLen is sizeof(sockaddr_un.sun_path) on Linux.
+const maxUnixSocketPathLen = 108
+
 // IsSessionDirActive checks if the raylet socket is running. Connection means raylet is active.
 func IsSessionDirActive(sessionDir string) bool {
 	socketPath := filepath.Join(sessionDir, "sockets", "raylet")
+	// Linux limits unix socket paths (sun_path) to 108 bytes. When the Ray temp
+	// dir is reached through a long mount path (e.g. a node-level collector
+	// reading /var/lib/kubelet/pods/<uid>/volumes/...), dial through a short
+	// symlink instead: the kernel resolves it during lookup.
+	if len(socketPath) >= maxUnixSocketPathLen {
+		shortDir, err := os.MkdirTemp("", "rs")
+		if err != nil {
+			return false
+		}
+		defer os.RemoveAll(shortDir)
+		link := filepath.Join(shortDir, "s")
+		if err := os.Symlink(filepath.Dir(socketPath), link); err != nil {
+			return false
+		}
+		socketPath = filepath.Join(link, "raylet")
+	}
 	conn, err := (&net.Dialer{Timeout: 1 * time.Second}).DialContext(context.Background(), "unix", socketPath)
 	if err == nil {
 		conn.Close()
@@ -86,23 +105,41 @@ func IsSessionDirActive(sessionDir string) bool {
 	return false
 }
 
+// ResolveSessionLatest resolves $RAY_TMP_ROOT/session_latest to the active
+// session directory.
+//
+// Ray creates session_latest as an absolute symlink (e.g. /tmp/ray/session_X).
+// When the Ray temp dir is viewed from another mount point, such as a node-level
+// DaemonSet reading a hostPath or a kubelet emptyDir path, that absolute target
+// does not exist. In that case the target is rebased onto GetTmpRayRoot(),
+// since session directories always live next to the symlink.
+func ResolveSessionLatest() (string, error) {
+	symlinkPath := GetRaySessionLatestPath()
+	target, err := os.Readlink(symlinkPath)
+	if err != nil {
+		// Not a symlink (or missing): fall back to the generic resolver so
+		// callers see the same errors as before.
+		return filepath.EvalSymlinks(symlinkPath)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(symlinkPath), target)
+	}
+	target = filepath.Clean(target)
+	if _, statErr := os.Stat(target); statErr != nil {
+		rebased := filepath.Join(GetTmpRayRoot(), filepath.Base(target))
+		if _, err := os.Stat(rebased); err == nil {
+			return rebased, nil
+		}
+		return "", statErr
+	}
+	return filepath.EvalSymlinks(target)
+}
+
 func GetSessionDir() (string, error) {
 	var lastErr error
 	for range 12 {
 		symlinkPath := GetRaySessionLatestPath()
-		resolvedPath, resolveErr := filepath.EvalSymlinks(symlinkPath)
-		if resolveErr != nil {
-			// Fallback: readlink directly
-			var rp string
-			rp, resolveErr = os.Readlink(symlinkPath)
-			if resolveErr == nil {
-				// If readlink returned a relative target (e.g. session_2026-...), convert to absolute
-				if !filepath.IsAbs(rp) {
-					rp = filepath.Join(filepath.Dir(symlinkPath), rp)
-				}
-				resolvedPath = filepath.Clean(rp)
-			}
-		}
+		resolvedPath, resolveErr := ResolveSessionLatest()
 
 		if resolveErr == nil {
 			if IsSessionDirActive(resolvedPath) {

@@ -1,0 +1,127 @@
+# PoC for kuberay#5606. Mode A: Ray logs on a per-Pod hostPath (survives Pod deletion; needs PSA privileged in this namespace).
+# No collector sidecar: requires config/daemonset/collector-daemonset.yaml with LOG_ACCESS_MODE=hostpath.
+apiVersion: ray.io/v1
+kind: RayCluster
+metadata:
+  name: raycluster-ds-hostpath
+spec:
+  headGroupSpec:
+    rayStartParams:
+      dashboard-host: 0.0.0.0
+      num-cpus: "0"
+    template:
+      spec:
+        initContainers:
+        # hostPath subdirs are created root-owned; Ray runs as uid 1000.
+        - name: chown-ray-logs
+          image: busybox:1.36
+          command: ["sh", "-c", "chown 1000:100 /tmp/ray"]
+          env:
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+            subPathExpr: $(POD_NAMESPACE)_$(POD_NAME)
+        containers:
+        - name: ray-head
+          image: rayproject/ray:2.58.0
+          imagePullPolicy: IfNotPresent
+          env:
+          - name: HOST_IP
+            valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          - name: RAY_enable_ray_event
+            value: "true"
+          - name: RAY_enable_core_worker_ray_event_to_aggregator
+            value: "true"
+          # Node-level collector instead of the sidecar's localhost:8084; the path
+          # identifies the sender (Ray events carry no cluster identity, and hostPort
+          # traffic may be SNATed so the source IP is unusable).
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR
+            value: "http://$(HOST_IP):8084/v1/events/$(POD_NAMESPACE)/$(POD_NAME)"
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
+            value: "ALL"
+          resources:
+            limits:
+              cpu: "5"
+              memory: 10G
+            requests:
+              cpu: "50m"
+              memory: 1G
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+            # Per-Pod dir on the node: /var/lib/ray-collector/pods/<ns>_<pod>
+            subPathExpr: $(POD_NAMESPACE)_$(POD_NAME)
+        volumes:
+        - name: ray-logs
+          hostPath:
+            path: /var/lib/ray-collector/pods
+            type: DirectoryOrCreate
+  workerGroupSpecs:
+  - groupName: cpu
+    minReplicas: 1
+    maxReplicas: 10
+    replicas: 1
+    rayStartParams: {}
+    template:
+      spec:
+        initContainers:
+        # hostPath subdirs are created root-owned; Ray runs as uid 1000.
+        - name: chown-ray-logs
+          image: busybox:1.36
+          command: ["sh", "-c", "chown 1000:100 /tmp/ray"]
+          env:
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+            subPathExpr: $(POD_NAMESPACE)_$(POD_NAME)
+        containers:
+        - name: ray-worker
+          image: rayproject/ray:2.58.0
+          imagePullPolicy: IfNotPresent
+          env:
+          - name: HOST_IP
+            valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+          - name: POD_NAME
+            valueFrom: {fieldRef: {fieldPath: metadata.name}}
+          - name: POD_NAMESPACE
+            valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+          - name: RAY_enable_ray_event
+            value: "true"
+          - name: RAY_enable_core_worker_ray_event_to_aggregator
+            value: "true"
+          # Node-level collector instead of the sidecar's localhost:8084; the path
+          # identifies the sender (Ray events carry no cluster identity, and hostPort
+          # traffic may be SNATed so the source IP is unusable).
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EVENTS_EXPORT_ADDR
+            value: "http://$(HOST_IP):8084/v1/events/$(POD_NAMESPACE)/$(POD_NAME)"
+          - name: RAY_DASHBOARD_AGGREGATOR_AGENT_EXPOSABLE_EVENT_TYPES
+            value: "ALL"
+          resources:
+            limits:
+              cpu: "2"
+              memory: 2G
+            requests:
+              cpu: "50m"
+              memory: 1G
+          volumeMounts:
+          - name: ray-logs
+            mountPath: /tmp/ray
+            # Per-Pod dir on the node: /var/lib/ray-collector/pods/<ns>_<pod>
+            subPathExpr: $(POD_NAMESPACE)_$(POD_NAME)
+        volumes:
+        - name: ray-logs
+          hostPath:
+            path: /var/lib/ray-collector/pods
+            type: DirectoryOrCreate

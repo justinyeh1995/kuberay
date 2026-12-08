@@ -390,3 +390,89 @@ func TestMoveLeftoverSessionLogs(t *testing.T) {
 		t.Errorf("Expected active logs to remain in %s, but got error: %v", activeLogsDir, err)
 	}
 }
+
+func TestResolveSessionLatest(t *testing.T) {
+	const session = "session_2026-12-06_10-00-00_000000_1"
+
+	t.Run("absolute target from another mount point is rebased", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("RAY_TMP_ROOT", root)
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		// Ray writes an absolute link to /tmp/ray/<session>; this path does not
+		// exist when the dir is viewed from a DaemonSet mount.
+		require.NoError(t, os.Symlink(filepath.Join("/nonexistent-ray-root", session), filepath.Join(root, "session_latest")))
+
+		got, err := ResolveSessionLatest()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(root, session), got)
+	})
+
+	t.Run("valid absolute target is kept", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("RAY_TMP_ROOT", root)
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(root, session), filepath.Join(root, "session_latest")))
+
+		got, err := ResolveSessionLatest()
+		require.NoError(t, err)
+		want, err := filepath.EvalSymlinks(filepath.Join(root, session))
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("relative target", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("RAY_TMP_ROOT", root)
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		require.NoError(t, os.Symlink(session, filepath.Join(root, "session_latest")))
+
+		got, err := ResolveSessionLatest()
+		require.NoError(t, err)
+		assert.Equal(t, session, filepath.Base(got))
+	})
+
+	t.Run("dangling target", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("RAY_TMP_ROOT", root)
+		require.NoError(t, os.Symlink("/nonexistent-ray-root/"+session, filepath.Join(root, "session_latest")))
+
+		_, err := ResolveSessionLatest()
+		require.Error(t, err)
+		assert.True(t, os.IsNotExist(err))
+	})
+
+	t.Run("missing symlink", func(t *testing.T) {
+		t.Setenv("RAY_TMP_ROOT", t.TempDir())
+		_, err := ResolveSessionLatest()
+		assert.True(t, os.IsNotExist(err))
+	})
+}
+
+func TestIsSessionDirActiveLongPath(t *testing.T) {
+	// Build a session dir whose raylet socket path exceeds the 108-byte sun_path
+	// limit, as seen by a node-level collector reading kubelet volume dirs.
+	sessionDir := filepath.Join(t.TempDir(), strings.Repeat("x", 60), strings.Repeat("y", 60))
+	sockDir := filepath.Join(sessionDir, "sockets")
+	require.NoError(t, os.MkdirAll(sockDir, 0o755))
+	require.Greater(t, len(filepath.Join(sockDir, "raylet")), maxUnixSocketPathLen)
+
+	assert.False(t, IsSessionDirActive(sessionDir), "no socket yet")
+
+	// Listen via a short symlink, since listening on the long path would fail too.
+	short := filepath.Join(t.TempDir(), "s")
+	require.NoError(t, os.Symlink(sockDir, short))
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", filepath.Join(short, "raylet"))
+	require.NoError(t, err)
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			c.Close()
+		}
+	}()
+
+	assert.True(t, IsSessionDirActive(sessionDir))
+}
