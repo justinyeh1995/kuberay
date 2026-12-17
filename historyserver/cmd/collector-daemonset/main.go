@@ -98,7 +98,7 @@ func main() {
 	flag.IntVar(&cfg.eventsPort, "events-port", 8084, "node-wide Ray events port (exposed as hostPort)")
 	flag.IntVar(&cfg.childPortBase, "child-port-base", 20000, "first loopback port for per-Pod children")
 	flag.IntVar(&cfg.dashboardPort, "dashboard-port", 8265, "")
-	flag.StringVar(&cfg.stopOn, "stop-on", envOr("STOP_ON", stopOnContainersExited), "when to stop a Pod's collector: containers-exited | terminating")
+	flag.StringVar(&cfg.stopOn, "stop-on", os.Getenv("STOP_ON"), "when to stop a Pod's collector: containers-exited | terminating (default: per mode)")
 	flag.Parse()
 	cfg.nodeName = os.Getenv("NODE_NAME")
 	if cfg.nodeName == "" {
@@ -107,6 +107,14 @@ func main() {
 	if cfg.mode != modeHostPath && cfg.mode != modeEmptyDir {
 		logrus.Fatalf("unknown mode %q", cfg.mode)
 	}
+	stopOn, warning, err := resolveStopOn(cfg.mode, cfg.stopOn)
+	if err != nil {
+		logrus.Fatal(err)
+	}
+	if warning != "" {
+		logrus.Warn(warning)
+	}
+	cfg.stopOn = stopOn
 	logrus.Infof("collector-daemonset starting: %+v", cfg)
 
 	restCfg, err := rest.InClusterConfig()
@@ -174,13 +182,42 @@ func main() {
 	logrus.Info("all children exited")
 }
 
-// onPod reconciles a single Ray Pod: start a child when it is running with an
-// IP and its log dir is reachable, and stop it when the Pod goes away.
+// resolveStopOn picks when a Pod's collector does its final flush.
 //
-// With stopOn=containers-exited (default) the child keeps running until every
-// Ray container has exited, so it still receives Ray's last events and log
-// lines written during Ray's own shutdown. A sidecar cannot do this: it gets
-// SIGTERM at the same moment as Ray. stopOn=terminating mimics the sidecar.
+// containers-exited waits until every Ray container has exited, so it also
+// gets the log lines and events Ray writes while shutting down. That only works
+// with hostpath: the files outlive the Pod. With emptydir the kubelet removes
+// the volume as soon as the containers have exited, so waiting means the final
+// flush likely finds nothing. emptydir therefore defaults to terminating, which
+// flushes when the Pod gets a deletionTimestamp, the same moment a sidecar gets
+// SIGTERM. Unlike a sidecar, it does not keep the Pod (and its emptyDir) alive
+// while it flushes, so it is still racing the kubelet.
+//
+// An empty stopOn means the per-mode default. An explicit value is honored,
+// with a warning for the emptydir + containers-exited combination. An unknown
+// value is an error instead of silently meaning containers-exited.
+func resolveStopOn(mode, stopOn string) (resolved, warning string, err error) {
+	switch stopOn {
+	case "":
+		if mode == modeEmptyDir {
+			return stopOnTerminating, "", nil
+		}
+		return stopOnContainersExited, "", nil
+	case stopOnTerminating:
+		return stopOn, "", nil
+	case stopOnContainersExited:
+		if mode == modeEmptyDir {
+			return stopOn, "stop-on=containers-exited with mode=emptydir: the kubelet removes the emptyDir once the containers exit, so the final flush will likely find no files", nil
+		}
+		return stopOn, "", nil
+	default:
+		return "", "", fmt.Errorf("unknown stop-on %q: want %q or %q", stopOn, stopOnContainersExited, stopOnTerminating)
+	}
+}
+
+// onPod reconciles a single Ray Pod: start a child when it is running with an
+// IP and its log dir is reachable, and stop it when the Pod goes away. When it
+// stops depends on stopOn; see resolveStopOn.
 func (s *supervisor) onPod(p *corev1.Pod) {
 	uid := string(p.UID)
 	done := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
