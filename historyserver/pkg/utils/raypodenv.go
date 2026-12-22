@@ -80,25 +80,42 @@ func (e *RayPodEnv) PersistCompletePath() string {
 	return filepath.Join(e.TmpRoot(), "persist-complete-logs")
 }
 
+// ResolveSessionLatest resolves session_latest to the active session directory.
+//
+// Ray creates session_latest as an absolute symlink (e.g. /tmp/ray/session_X).
+// When the Ray temp dir is read from another mount point, such as a node-level
+// collector reading a hostPath or the kubelet's emptyDir path, that absolute
+// target does not exist. The target is then rebased onto TmpRoot, since session
+// directories always live next to the symlink.
+func (e *RayPodEnv) ResolveSessionLatest() (string, error) {
+	symlinkPath := e.SessionLatestPath()
+	target, err := os.Readlink(symlinkPath)
+	if err != nil {
+		// Not a symlink (or missing): fall back to the generic resolver so
+		// callers see the same errors as before.
+		return filepath.EvalSymlinks(symlinkPath)
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(symlinkPath), target)
+	}
+	target = filepath.Clean(target)
+	if _, statErr := os.Stat(target); statErr != nil {
+		rebased := filepath.Join(e.TmpRoot(), filepath.Base(target))
+		if _, err := os.Stat(rebased); err == nil {
+			return rebased, nil
+		}
+		return "", statErr
+	}
+	return filepath.EvalSymlinks(target)
+}
+
 // GetSessionDir waits for session_latest to point to an active session and
 // returns that session's directory.
 func (e *RayPodEnv) GetSessionDir() (string, error) {
 	var lastErr error
 	for range 12 {
 		symlinkPath := e.SessionLatestPath()
-		resolvedPath, resolveErr := filepath.EvalSymlinks(symlinkPath)
-		if resolveErr != nil {
-			// Fallback: readlink directly
-			var rp string
-			rp, resolveErr = os.Readlink(symlinkPath)
-			if resolveErr == nil {
-				// If readlink returned a relative target (e.g. session_2026-...), convert to absolute
-				if !filepath.IsAbs(rp) {
-					rp = filepath.Join(filepath.Dir(symlinkPath), rp)
-				}
-				resolvedPath = filepath.Clean(rp)
-			}
-		}
+		resolvedPath, resolveErr := e.ResolveSessionLatest()
 
 		if resolveErr == nil {
 			if IsSessionDirActive(resolvedPath) {

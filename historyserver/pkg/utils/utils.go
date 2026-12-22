@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -72,9 +73,28 @@ const (
 	Connector = "_"
 )
 
+// maxUnixSocketPathLen is sizeof(sockaddr_un.sun_path) on Linux.
+const maxUnixSocketPathLen = 108
+
 // IsSessionDirActive checks if the raylet socket is running. Connection means raylet is active.
 func IsSessionDirActive(sessionDir string) bool {
 	socketPath := filepath.Join(sessionDir, "sockets", "raylet")
+	// Linux limits unix socket paths (sun_path) to 108 bytes. When the Ray temp
+	// dir is reached through a long mount path (e.g. a node-level collector
+	// reading /var/lib/kubelet/pods/<uid>/volumes/...), dial through a short
+	// symlink instead: the kernel resolves it during lookup.
+	if len(socketPath) >= maxUnixSocketPathLen {
+		shortDir, err := os.MkdirTemp("", "rs")
+		if err != nil {
+			return false
+		}
+		defer os.RemoveAll(shortDir)
+		link := filepath.Join(shortDir, "s")
+		if err := os.Symlink(filepath.Dir(socketPath), link); err != nil {
+			return false
+		}
+		socketPath = filepath.Join(link, "raylet")
+	}
 	conn, err := (&net.Dialer{Timeout: 1 * time.Second}).DialContext(context.Background(), "unix", socketPath)
 	if err == nil {
 		conn.Close()

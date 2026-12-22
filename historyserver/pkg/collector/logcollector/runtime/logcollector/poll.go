@@ -191,7 +191,7 @@ func (r *RayLogHandler) pollCycle(ctx context.Context, sessionName string, state
 
 // currentSessionName resolves session_latest without retrying, for callers that must not block.
 func (r *RayLogHandler) currentSessionName() (string, error) {
-	sessionRealDir, err := filepath.EvalSymlinks(r.podEnv().SessionLatestPath())
+	sessionRealDir, err := r.podEnv().ResolveSessionLatest()
 	if err != nil {
 		return "", err
 	}

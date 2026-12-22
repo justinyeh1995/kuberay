@@ -1,10 +1,12 @@
 package utils
 
 import (
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -91,4 +93,74 @@ func TestRayPodEnv_K8sTokenPath(t *testing.T) {
 	err := missing.SetRayAuthHeader(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "none")
+}
+
+func TestRayPodEnv_ResolveSessionLatest(t *testing.T) {
+	const session = "session_2026-12-06_10-00-00_000000_1"
+
+	t.Run("absolute target from another mount point is rebased", func(t *testing.T) {
+		root := t.TempDir()
+		env := &RayPodEnv{TmpRayRoot: root}
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		// Ray writes an absolute link to /tmp/ray/<session>; this path does not
+		// exist when the dir is viewed from a node-level mount.
+		require.NoError(t, os.Symlink(filepath.Join("/nonexistent-ray-root", session), env.SessionLatestPath()))
+
+		got, err := env.ResolveSessionLatest()
+		require.NoError(t, err)
+		assert.Equal(t, filepath.Join(root, session), got)
+	})
+
+	t.Run("valid absolute target is kept", func(t *testing.T) {
+		root := t.TempDir()
+		env := &RayPodEnv{TmpRayRoot: root}
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		require.NoError(t, os.Symlink(filepath.Join(root, session), env.SessionLatestPath()))
+
+		got, err := env.ResolveSessionLatest()
+		require.NoError(t, err)
+		want, err := filepath.EvalSymlinks(filepath.Join(root, session))
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("relative target", func(t *testing.T) {
+		root := t.TempDir()
+		env := &RayPodEnv{TmpRayRoot: root}
+		require.NoError(t, os.Mkdir(filepath.Join(root, session), 0o755))
+		require.NoError(t, os.Symlink(session, env.SessionLatestPath()))
+
+		got, err := env.ResolveSessionLatest()
+		require.NoError(t, err)
+		assert.Equal(t, session, filepath.Base(got))
+	})
+
+	t.Run("dangling target", func(t *testing.T) {
+		root := t.TempDir()
+		env := &RayPodEnv{TmpRayRoot: root}
+		require.NoError(t, os.Symlink("/nonexistent-ray-root/"+session, env.SessionLatestPath()))
+
+		_, err := env.ResolveSessionLatest()
+		require.Error(t, err)
+		assert.True(t, os.IsNotExist(err))
+	})
+}
+
+func TestIsSessionDirActive_LongPath(t *testing.T) {
+	// A session dir whose socket path exceeds sun_path must still be dialable.
+	base := t.TempDir()
+	sessionDir := filepath.Join(base, strings.Repeat("d", 120-len(base)))
+	require.NoError(t, os.MkdirAll(filepath.Join(sessionDir, "sockets"), 0o755))
+	socketPath := filepath.Join(sessionDir, "sockets", "raylet")
+	require.GreaterOrEqual(t, len(socketPath), maxUnixSocketPathLen)
+
+	// Listen through a short symlink, since the long path cannot be bound directly.
+	short := filepath.Join(os.TempDir(), "rs-test-"+filepath.Base(base))
+	require.NoError(t, os.Symlink(filepath.Join(sessionDir, "sockets"), short))
+	t.Cleanup(func() { os.Remove(short) })
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", filepath.Join(short, "raylet"))
+	require.NoError(t, err)
+	defer ln.Close()
+
+	assert.True(t, IsSessionDirActive(sessionDir))
 }
