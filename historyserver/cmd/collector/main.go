@@ -300,7 +300,7 @@ func main() {
 		wg.Go(func() {
 			logCollector := runtime.NewCollector(&globalConfig, writer)
 			if err := logCollector.Run(stop); err != nil {
-				logrus.Errorf("Log collector exited with error: %v", err)
+				logrus.Fatalf("Log collector exited with error: %v", err)
 			}
 			logrus.Info("Log collector shutdown")
 		})
