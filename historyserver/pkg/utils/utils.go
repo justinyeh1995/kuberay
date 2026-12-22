@@ -4,13 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
-	"net/http"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -86,110 +83,20 @@ func IsSessionDirActive(sessionDir string) bool {
 	return false
 }
 
+// GetSessionDir waits for the active Ray session directory under RAY_TMP_ROOT.
 func GetSessionDir() (string, error) {
-	var lastErr error
-	for range 12 {
-		symlinkPath := GetRaySessionLatestPath()
-		resolvedPath, resolveErr := filepath.EvalSymlinks(symlinkPath)
-		if resolveErr != nil {
-			// Fallback: readlink directly
-			var rp string
-			rp, resolveErr = os.Readlink(symlinkPath)
-			if resolveErr == nil {
-				// If readlink returned a relative target (e.g. session_2026-...), convert to absolute
-				if !filepath.IsAbs(rp) {
-					rp = filepath.Join(filepath.Dir(symlinkPath), rp)
-				}
-				resolvedPath = filepath.Clean(rp)
-			}
-		}
-
-		if resolveErr == nil {
-			if IsSessionDirActive(resolvedPath) {
-				return resolvedPath, nil
-			}
-			logrus.Infof("Session directory resolved to %s, but it is not active (raylet socket not ready). Retrying...", resolvedPath)
-		} else {
-			if !os.IsNotExist(resolveErr) {
-				return "", fmt.Errorf("failed to resolve session_latest symlink %s: %w", symlinkPath, resolveErr)
-			}
-			lastErr = resolveErr
-			logrus.Warnf("Failed to read/resolve session_latest symlink: %v. Retrying...", resolveErr)
-		}
-
-		time.Sleep(time.Second * 5)
-	}
-	return "", fmt.Errorf("timeout waiting for active Ray session: %w", lastErr)
+	return RayPodEnvFromOS().GetSessionDir()
 }
 
-// MoveSessionLogsToPrevLogs moves the logs/ folder of the specified sessionDir to prev-logs
+// MoveSessionLogsToPrevLogs moves the logs/ folder of the specified sessionDir to prev-logs.
 func MoveSessionLogsToPrevLogs(sessionDir, nodeID string) error {
-	if nodeID == "" {
-		return fmt.Errorf("nodeID cannot be empty")
-	}
-	sessionName := filepath.Base(sessionDir)
-
-	oldLogsDir := filepath.Join(sessionDir, "logs")
-	if _, err := os.Stat(oldLogsDir); err != nil {
-		// No logs directory, nothing to move
-		return nil
-	}
-
-	dest := filepath.Join(GetTmpRayRoot(), "prev-logs", sessionName, nodeID)
-	if err := os.MkdirAll(dest, 0o755); err != nil {
-		return fmt.Errorf("failed to create destination path %s: %w", dest, err)
-	}
-
-	destLogsDir := filepath.Join(dest, "logs")
-	if err := os.Rename(oldLogsDir, destLogsDir); err != nil {
-		return fmt.Errorf("failed to move logs from %s to %s: %w", oldLogsDir, destLogsDir, err)
-	}
-	logrus.Infof("Moved session logs from %s to %s", oldLogsDir, destLogsDir)
-	return nil
+	return RayPodEnvFromOS().MoveSessionLogsToPrevLogs(sessionDir, nodeID)
 }
 
-// MoveLeftoverSessionLogs scans /tmp/ray/ for any old session_* directories (dirPath != activeSessionDir)
-// and moves their logs/ folder to prev-logs/<sessionName>/<nodeID>/logs for final upload and cleanup.
-//
-// Parity with Boilerplate Command:
-// This function replaces the exact shell check and move previously required in Ray container `command:` override:
-//
-//	[ -d "$RAY_TMP_ROOT/session_latest" ] && mv "$RAY_TMP_ROOT/session_latest/logs" "$dest/logs"
-//
-// Both the old command and this Go code move the previous session's logs out of the way before overwrite,
-// allowing logcollector to upload them to storage (GCS/S3) and clean up the temporary directory.
-//
-// Uses MoveSessionLogsToPrevLogs()
+// MoveLeftoverSessionLogs moves the logs of old session directories under
+// RAY_TMP_ROOT to prev-logs. See RayPodEnv.MoveLeftoverSessionLogs.
 func MoveLeftoverSessionLogs(activeSessionDir, nodeID string) error {
-	if activeSessionDir == "" || nodeID == "" {
-		return fmt.Errorf("activeSessionDir and nodeID cannot be empty")
-	}
-	activeSessionName := filepath.Base(activeSessionDir)
-	entries, err := os.ReadDir(GetTmpRayRoot())
-	if err != nil {
-		return fmt.Errorf("failed to read Ray temporary root directory %s: %w", GetTmpRayRoot(), err)
-	}
-	var moveErrs []string
-	for _, entry := range entries {
-		if entry.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "session_") {
-			continue
-		}
-		if entry.Name() == activeSessionName || entry.Name() == "session_latest" {
-			continue
-		}
-		dirPath := filepath.Join(GetTmpRayRoot(), entry.Name())
-		if err := MoveSessionLogsToPrevLogs(dirPath, nodeID); err != nil {
-			logrus.Warnf("Failed to relocate leftover session logs for %s: %v", dirPath, err)
-			moveErrs = append(moveErrs, fmt.Sprintf("%s: %v", dirPath, err))
-		}
-	}
-	if len(moveErrs) > 0 {
-		return fmt.Errorf("failed to relocate some session logs: %s", strings.Join(moveErrs, "; "))
-	}
-	return nil
+	return RayPodEnvFromOS().MoveLeftoverSessionLogs(activeSessionDir, nodeID)
 }
 
 type nodeSummaryResp struct {
@@ -211,79 +118,12 @@ var (
 
 // FetchCurrentNodeID performs a single non-blocking query to discover the active Ray NodeID for the current Pod IP.
 func FetchCurrentNodeID() (string, error) {
-	podIP := os.Getenv("POD_IP")
-	if podIP == "" {
-		return "", ErrPodIPNotSet
-	}
-	rayheadAddr := os.Getenv("FQ_RAY_IP")
-	if rayheadAddr == "" {
-		return "", ErrFQRayIPNotSet
-	}
-	addr := rayheadAddr
-	scheme := "http://"
-	if after, ok := strings.CutPrefix(addr, "https://"); ok {
-		scheme, addr = "https://", after
-	}
-	addr = strings.TrimPrefix(addr, "http://")
-	if !strings.Contains(addr, ":") {
-		port := os.Getenv("RAY_DASHBOARD_PORT")
-		if port == "" {
-			port = "8265"
-		}
-		addr += ":" + port
-	}
-	endpoint := fmt.Sprintf("%s%s/api/v0/nodes?limit=10000", scheme, strings.TrimRight(addr, "/"))
-	client := &http.Client{Timeout: 1 * time.Second}
-
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, endpoint, nil)
-	if err != nil {
-		return "", err
-	}
-	if err := SetRayAuthHeader(req); err != nil {
-		return "", fmt.Errorf("failed to authenticate request to %s: %w", endpoint, err)
-	}
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if IsAuthFailure(resp.StatusCode) {
-		return "", fmt.Errorf("%w: HTTP status %d from endpoint %s", errDashboardAuthFailed, resp.StatusCode, endpoint)
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP status %d from endpoint %s", resp.StatusCode, endpoint)
-	}
-
-	var payload nodeSummaryResp
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return "", err
-	}
-	for _, node := range payload.Data.Result.Result {
-		if node.NodeIP == podIP && node.NodeID != "" && node.State == "ALIVE" {
-			return node.NodeID, nil
-		}
-	}
-	return "", fmt.Errorf("no ALIVE Ray node found for Pod IP %s", podIP)
+	return RayPodEnvFromOS().FetchCurrentNodeID()
 }
 
+// GetNodeRayIDWithFQIP retries FetchCurrentNodeID until the Ray head is ready.
 func GetNodeRayIDWithFQIP() (string, error) {
-	var lastErr error
-	// Retry loop waiting for Ray Head to become ready. 12 times so the total timeout is 60 seconds
-	for i := range 12 {
-		nodeID, err := FetchCurrentNodeID()
-		if err == nil {
-			return nodeID, nil
-		}
-		if errors.Is(err, ErrPodIPNotSet) || errors.Is(err, ErrFQRayIPNotSet) ||
-			errors.Is(err, errDashboardAuthFailed) || errors.Is(err, errRayAuthConfig) {
-			return "", err
-		}
-		logrus.Warnf("Attempt %d/12 to discover Ray NodeID failed: %v, retrying in 5s", i+1, err)
-		lastErr = err
-		time.Sleep(5 * time.Second)
-	}
-	return "", fmt.Errorf("timeout: failed to discover Ray NodeID via HTTP endpoint for Pod IP %s: %w", os.Getenv("POD_IP"), lastErr)
+	return RayPodEnvFromOS().GetNodeRayIDWithFQIP()
 }
 
 // ConvertBase64ToHex converts an ID to hex format.

@@ -77,7 +77,7 @@ func (r *RayLogHandler) fetchAndStoreEndpoint(cfg endpointFetchConfig) {
 			return
 		}
 
-		if err := utils.SetRayAuthHeader(req); err != nil {
+		if err := r.podEnv().SetRayAuthHeader(req); err != nil {
 			cancel()
 			logrus.Errorf("Failed to authenticate request for %s: %v", cfg.endpoint, err)
 			return
@@ -157,7 +157,7 @@ func (r *RayLogHandler) fetchAndStoreEndpoint(cfg endpointFetchConfig) {
 // resolveSessionName waits for the session_latest symlink to appear and resolves
 // the session name from it. It retries with exponential backoff.
 func (r *RayLogHandler) resolveSessionName() (string, error) {
-	sessionLatestDir := utils.GetRaySessionLatestPath()
+	sessionLatestDir := r.podEnv().SessionLatestPath()
 	retryInterval := defaultRetryInterval
 
 	for {

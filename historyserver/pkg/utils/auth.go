@@ -2,7 +2,6 @@ package utils
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"strconv"
@@ -34,41 +33,14 @@ func isK8sTokenAuthEnabled() bool {
 	return err == nil && enabled
 }
 
-func staticAuthToken() string {
-	return strings.TrimSpace(os.Getenv(RAY_AUTH_TOKEN_ENV_VAR))
-}
-
 func getRayAuthToken() (string, error) {
-	switch {
-	case isK8sTokenAuthEnabled():
-		raw, err := os.ReadFile(RayK8sTokenPath)
-		if err != nil {
-			return "", fmt.Errorf("%w: failed to read projected ServiceAccount token at %s: %w", errRayAuthConfig, RayK8sTokenPath, err)
-		}
-		token := strings.TrimSpace(string(raw))
-		if token == "" {
-			return "", fmt.Errorf("%w: projected ServiceAccount token at %s is empty", errRayAuthConfig, RayK8sTokenPath)
-		}
-		return token, nil
-	case staticAuthToken() != "":
-		return staticAuthToken(), nil
-	case isRayAuthEnabled():
-		return "", fmt.Errorf("%w: %s=%s but no credential is available: set %s, or %s=true with the projected token volume mounted at %s",
-			errRayAuthConfig, RAY_AUTH_MODE_ENV_VAR, RayAuthModeToken, RAY_AUTH_TOKEN_ENV_VAR, RAY_ENABLE_K8S_TOKEN_AUTH_ENV_VAR, RayTokenMountPath)
-	default:
-		return "", nil
-	}
+	return RayPodEnvFromOS().rayAuthToken()
 }
 
+// SetRayAuthHeader sets the Ray Dashboard credential from the process
+// environment on req. See RayPodEnv.SetRayAuthHeader.
 func SetRayAuthHeader(req *http.Request) error {
-	token, err := getRayAuthToken()
-	if err != nil {
-		return err
-	}
-	if token != "" {
-		req.Header.Set(RayAuthHeader, "Bearer "+token)
-	}
-	return nil
+	return RayPodEnvFromOS().SetRayAuthHeader(req)
 }
 
 func IsAuthFailure(statusCode int) bool {

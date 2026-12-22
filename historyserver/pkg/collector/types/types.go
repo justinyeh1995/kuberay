@@ -4,6 +4,8 @@ import (
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/validation/field"
+
+	"github.com/ray-project/kuberay/historyserver/pkg/utils"
 )
 
 type RayHistoryServerConfig struct {
@@ -42,6 +44,10 @@ type RayCollectorConfig struct {
 	// JSONL files are uploaded as-is. Events are always written to local
 	// disk first regardless of this setting.
 	EventCompressionEnabled bool
+
+	// PodEnv describes the Ray Pod to collect from. Nil means the process
+	// environment, as in a sidecar collector.
+	PodEnv *utils.RayPodEnv
 }
 
 // ValidateRayHanderConfig is

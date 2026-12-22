@@ -689,3 +689,42 @@ func TestAtomicInt64Type(t *testing.T) {
 	x.Store(5)
 	assert.Equal(t, int64(5), x.Load())
 }
+
+// Two collectors in one process must each serve their own events: Handler
+// must not register on a process-wide mux.
+func TestHandler_TwoCollectorsInOneProcess(t *testing.T) {
+	first := newTestCollector(t, newMockWriter(), Options{})
+	second := newTestCollector(t, newMockWriter(), Options{})
+
+	post := func(h http.Handler, eventID string) int {
+		body, err := json.Marshal([]map[string]any{{
+			"eventId":     eventID,
+			"eventType":   "NODE_LIFECYCLE_EVENT",
+			"timestamp":   time.Now().UTC().Format(time.RFC3339Nano),
+			"sessionName": "session_abc",
+		}})
+		require.NoError(t, err)
+		req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/v1/events", bytes.NewReader(body))
+		req.Header.Set("Content-Type", restful.MIME_JSON)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	require.Equal(t, http.StatusOK, post(first.Handler(), "to-first"))
+	require.Equal(t, http.StatusOK, post(second.Handler(), "to-second"))
+
+	read := func(ec *EventCollector) string {
+		state, ok := ec.activeFiles[categoryNodeEvents]
+		require.True(t, ok)
+		require.NoError(t, state.writer.Flush())
+		data, err := os.ReadFile(state.path)
+		require.NoError(t, err)
+		return string(data)
+	}
+	firstData, secondData := read(first), read(second)
+	assert.Contains(t, firstData, "to-first")
+	assert.NotContains(t, firstData, "to-second")
+	assert.Contains(t, secondData, "to-second")
+	assert.NotContains(t, secondData, "to-first")
+}

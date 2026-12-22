@@ -133,7 +133,7 @@ func (r *RayLogHandler) pollAdditionalEndpointsPeriodically(stop <-chan struct{}
 		}
 	}()
 
-	sessionName, err := waitForSessionName(ctx)
+	sessionName, err := r.waitForSessionName(ctx)
 	if err != nil {
 		logrus.Errorf("Failed to resolve session name for endpoint polling: %v", err)
 		return periodicPollResult{}
@@ -159,9 +159,9 @@ func (r *RayLogHandler) pollAdditionalEndpointsPeriodically(stop <-chan struct{}
 
 // waitForSessionName resolves session_latest, retrying until ctx is canceled:
 // at startup the symlink appears only once Ray has bootstrapped.
-func waitForSessionName(ctx context.Context) (string, error) {
+func (r *RayLogHandler) waitForSessionName(ctx context.Context) (string, error) {
 	for {
-		name, err := currentSessionName()
+		name, err := r.currentSessionName()
 		if err == nil {
 			return name, nil
 		}
@@ -177,7 +177,7 @@ func waitForSessionName(ctx context.Context) (string, error) {
 // pollCycle runs one polling pass, re-resolving the session first: the Ray head container
 // can restart alone, starting a new session (and new job IDs) while this sidecar lives on.
 func (r *RayLogHandler) pollCycle(ctx context.Context, sessionName string, state *datasetPollState) (string, *datasetPollState) {
-	switch current, err := currentSessionName(); {
+	switch current, err := r.currentSessionName(); {
 	case err != nil:
 		logrus.Warnf("Failed to re-resolve session name, polling into %s: %v", sessionName, err)
 	case current != sessionName:
@@ -190,8 +190,8 @@ func (r *RayLogHandler) pollCycle(ctx context.Context, sessionName string, state
 }
 
 // currentSessionName resolves session_latest without retrying, for callers that must not block.
-func currentSessionName() (string, error) {
-	sessionRealDir, err := filepath.EvalSymlinks(utils.GetRaySessionLatestPath())
+func (r *RayLogHandler) currentSessionName() (string, error) {
+	sessionRealDir, err := filepath.EvalSymlinks(r.podEnv().SessionLatestPath())
 	if err != nil {
 		return "", err
 	}
@@ -202,7 +202,7 @@ func currentSessionName() (string, error) {
 func (r *RayLogHandler) processAdditionalEndpoints(previous periodicPollResult) {
 	logrus.Info("Processing polled endpoints before shutdown")
 
-	sessionName, err := currentSessionName()
+	sessionName, err := r.currentSessionName()
 	if err != nil {
 		logrus.Errorf("Failed to resolve session name for final endpoint poll: %v", err)
 		return
@@ -364,7 +364,7 @@ func (r *RayLogHandler) fetchEndpoint(parent context.Context, endpoint string) (
 		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
-	if err := utils.SetRayAuthHeader(req); err != nil {
+	if err := r.podEnv().SetRayAuthHeader(req); err != nil {
 		return nil, fmt.Errorf("failed to authenticate request: %w", err)
 	}
 

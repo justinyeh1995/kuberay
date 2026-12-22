@@ -60,6 +60,9 @@ type Options struct {
 	// are uploaded as-is. Events are always written to local disk first
 	// regardless of this setting.
 	CompressionEnabled bool
+	// PodEnv describes the Ray Pod whose events this collector receives. Nil
+	// means the process environment, as in a sidecar.
+	PodEnv *utils.RayPodEnv
 }
 
 // eventTypesWithJobID enumerates event types whose payload carries a jobId.
@@ -154,6 +157,8 @@ type EventCollector struct {
 	maxDiskBytes       int64
 	compressionEnabled bool
 
+	podEnv *utils.RayPodEnv
+
 	draining   atomic.Bool    // set during shutdown to reject new events
 	inflightWG sync.WaitGroup // tracks in-flight PersistEvents handlers
 
@@ -204,6 +209,7 @@ func NewEventCollector(
 		maxFileSizeBytes:   opts.MaxFileSizeBytes,
 		maxDiskBytes:       opts.MaxDiskBytes,
 		compressionEnabled: opts.CompressionEnabled,
+		podEnv:             opts.PodEnv,
 		activeFiles:        make(map[string]*activeFileState),
 		rotationQueue:      make(chan rotationTask, rotationQueueSize),
 	}
@@ -228,26 +234,35 @@ func (ec *EventCollector) UpdateNodeID(newNodeID string) {
 	}
 }
 
+// Run starts the collector, serves its events endpoint on port, and drains
+// to storage once stop is closed. It is what a sidecar collector runs; a
+// process serving several Ray Pods uses Start, Handler and Stop instead.
 func (ec *EventCollector) Run(stop <-chan struct{}, port int) {
+	if err := ec.Start(); err != nil {
+		logrus.Fatal(err)
+	}
+
+	go func() {
+		logrus.Infof("Starting event collector on port %d", port)
+		logrus.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", port), ec.Handler()))
+	}()
+
+	<-stop
+	logrus.Info("Received stop signal, draining events to storage")
+	ec.Stop()
+}
+
+// Start prepares the local data dir, resumes files left by a previous run,
+// and starts the rotation and upload loops. It does not listen on any port:
+// serve Handler to receive events.
+func (ec *EventCollector) Start() error {
 	if err := os.MkdirAll(ec.dataDir, 0o755); err != nil {
-		logrus.Fatalf("Failed to create event data dir %s: %v", ec.dataDir, err)
+		return fmt.Errorf("failed to create event data dir %s: %w", ec.dataDir, err)
 	}
 
 	// Initialize disk usage counter + resume any files left from a prior run.
 	ec.initDiskUsage()
 	ec.resumePendingFiles()
-
-	ws := new(restful.WebService)
-	ws.Path("/v1")
-	ws.Consumes(restful.MIME_JSON)
-	ws.Produces(restful.MIME_JSON)
-	ws.Route(ws.POST("/events").To(ec.PersistEvents))
-	restful.Add(ws)
-
-	go func() {
-		logrus.Infof("Starting event collector on port %d", port)
-		logrus.Fatal(http.ListenAndServe(fmt.Sprintf(":%d", port), nil))
-	}()
 
 	ec.producersWG.Add(1)
 	go ec.rotationLoop()
@@ -257,9 +272,25 @@ func (ec *EventCollector) Run(stop <-chan struct{}, port int) {
 
 	ec.producersWG.Add(1)
 	go ec.diskReconcileLoop()
+	return nil
+}
 
-	<-stop
-	logrus.Info("Received stop signal, draining events to storage")
+// Handler returns an http.Handler serving POST /v1/events for this collector
+// only. It does not register anything on a process-wide mux, so several
+// collectors can live in one process.
+func (ec *EventCollector) Handler() http.Handler {
+	ws := new(restful.WebService)
+	ws.Path("/v1")
+	ws.Consumes(restful.MIME_JSON)
+	ws.Produces(restful.MIME_JSON)
+	ws.Route(ws.POST("/events").To(ec.PersistEvents))
+	container := restful.NewContainer()
+	container.Add(ws)
+	return container
+}
+
+// Stop rejects new events and drains everything on local disk to storage.
+func (ec *EventCollector) Stop() {
 	ec.shutdown()
 }
 
@@ -547,6 +578,14 @@ func (ec *EventCollector) clusterKey() string {
 	return fmt.Sprintf("%s_%s", ec.clusterName, ec.clusterNamespace)
 }
 
+// currentPodEnv returns the Ray Pod whose events this collector receives.
+func (ec *EventCollector) currentPodEnv() *utils.RayPodEnv {
+	if ec.podEnv != nil {
+		return ec.podEnv
+	}
+	return utils.RayPodEnvFromOS()
+}
+
 // rotationLoop periodically checks rotation conditions for each active file and
 // refreshes the node ID. The node ID is polled from the Ray dashboard, so a raylet
 // restart is picked up within nodeIDPollInterval.
@@ -562,7 +601,7 @@ func (ec *EventCollector) rotationLoop() {
 		case <-ticker.C:
 			ec.checkRotation()
 		case <-nodeIDTicker.C:
-			if freshNodeID, err := utils.FetchCurrentNodeID(); err == nil && freshNodeID != "" {
+			if freshNodeID, err := ec.currentPodEnv().FetchCurrentNodeID(); err == nil && freshNodeID != "" {
 				if hexID, err := utils.ConvertBase64ToHex(freshNodeID); err == nil && hexID != "" {
 					ec.UpdateNodeID(hexID)
 				}

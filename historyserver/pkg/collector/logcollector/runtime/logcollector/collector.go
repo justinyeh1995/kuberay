@@ -53,6 +53,17 @@ type RayLogHandler struct {
 	// prev-logs walk may update it concurrently.
 	activeMu   sync.Mutex
 	activeLogs map[activeLogKey]tailState
+	// PodEnv describes the Ray Pod this handler collects from. Nil means the
+	// process environment, as in a sidecar.
+	PodEnv *utils.RayPodEnv
+}
+
+// podEnv returns the Ray Pod this handler collects from.
+func (r *RayLogHandler) podEnv() *utils.RayPodEnv {
+	if r.PodEnv != nil {
+		return r.PodEnv
+	}
+	return utils.RayPodEnvFromOS()
 }
 
 func (r *RayLogHandler) GetRayNodeName() string {
@@ -72,15 +83,15 @@ func (r *RayLogHandler) SetRayNodeName(newNodeID string) {
 
 func (r *RayLogHandler) Run(stop <-chan struct{}) error {
 	// watchPath := r.LogDir
-	r.prevLogsDir = utils.GetRayPrevLogsPath()
-	r.persistCompleteLogsDir = utils.GetRayPersistCompletePath()
+	r.prevLogsDir = r.podEnv().PrevLogsPath()
+	r.persistCompleteLogsDir = r.podEnv().PersistCompletePath()
 
 	// Initialize log file paths storage
 	r.logFilePaths = make(map[string]bool)
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
-		logrus.Fatalf("Create fsnotify NewWatcher error %v", err)
+		return fmt.Errorf("create fsnotify watcher: %w", err)
 	}
 	defer watcher.Close()
 
@@ -138,7 +149,7 @@ func (r *RayLogHandler) processSessionLatestLogs() {
 	logrus.Info("Processing session_latest logs on shutdown...")
 
 	// Resolve the session_latest symlink to get the real session directory
-	sessionLatestDir := utils.GetRaySessionLatestPath()
+	sessionLatestDir := r.podEnv().SessionLatestPath()
 	sessionRealDir, err := filepath.EvalSymlinks(sessionLatestDir)
 	if err != nil {
 		logrus.Errorf("Failed to resolve session_latest symlink: %v", err)
@@ -661,7 +672,7 @@ func (r *RayLogHandler) processPrevLogFile(absoluteLogPathName, localLogDir, ses
 //		session_2024-12-15_10-30-45_123456    ← Empty file! The path itself is the information
 //		session_2024-12-15_14-20-10_789012
 func (r *RayLogHandler) WatchSessionLatestLoops() {
-	sessionLatestDir := utils.GetTmpRayRoot()
+	sessionLatestDir := r.podEnv().TmpRoot()
 	sessionLatestSymlink := filepath.Join(sessionLatestDir, "session_latest")
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -751,7 +762,7 @@ func (r *RayLogHandler) writeSessionMarker(sessionID string) error {
 
 // Polls if the active session changes, when it does, it moves the old session logs to a prev-logs/ folder.
 func (r *RayLogHandler) PollActiveSessionChanges() {
-	tmpRayRoot := utils.GetTmpRayRoot()
+	tmpRayRoot := r.podEnv().TmpRoot()
 	symlinkPath := filepath.Join(tmpRayRoot, "session_latest")
 
 	var lastResolvedDir string
@@ -759,7 +770,7 @@ func (r *RayLogHandler) PollActiveSessionChanges() {
 	if err == nil && currentActiveDir != "" {
 		if r.SessionDir != "" && currentActiveDir != r.SessionDir {
 			logrus.Infof("PollActiveSessionChanges: detected startup session change from %s to %s. Relocating startup session logs.", r.SessionDir, currentActiveDir)
-			if err := utils.MoveLeftoverSessionLogs(currentActiveDir, r.GetRayNodeName()); err != nil {
+			if err := r.podEnv().MoveLeftoverSessionLogs(currentActiveDir, r.GetRayNodeName()); err != nil {
 				logrus.Warnf("PollActiveSessionChanges: failed to relocate startup session logs: %v. Retrying on next poll tick.", err)
 				lastResolvedDir = r.SessionDir
 			} else {
@@ -790,14 +801,14 @@ func (r *RayLogHandler) PollActiveSessionChanges() {
 
 			if lastResolvedDir != "" && newResolvedDir != lastResolvedDir {
 				logrus.Infof("PollActiveSessionChanges: session changed from %s to %s. Relocating old logs.", lastResolvedDir, newResolvedDir)
-				if err := utils.MoveLeftoverSessionLogs(newResolvedDir, r.GetRayNodeName()); err != nil {
+				if err := r.podEnv().MoveLeftoverSessionLogs(newResolvedDir, r.GetRayNodeName()); err != nil {
 					logrus.Warnf("PollActiveSessionChanges: failed to relocate leftover session logs from %s to %s: %v. Retrying on next tick.", lastResolvedDir, newResolvedDir, err)
 					continue
 				}
 			}
 			lastResolvedDir = newResolvedDir
 
-			if freshNodeID, err := utils.FetchCurrentNodeID(); err == nil && freshNodeID != "" {
+			if freshNodeID, err := r.podEnv().FetchCurrentNodeID(); err == nil && freshNodeID != "" {
 				if hexID, err := utils.ConvertBase64ToHex(freshNodeID); err == nil && hexID != "" {
 					r.SetRayNodeName(hexID)
 				}

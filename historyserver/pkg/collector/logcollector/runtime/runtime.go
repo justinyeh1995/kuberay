@@ -44,6 +44,7 @@ func NewCollector(config *types.RayCollectorConfig, writer storage.StorageWriter
 		},
 		Writer:       writer,
 		ShutdownChan: make(chan struct{}),
+		PodEnv:       config.PodEnv,
 	}
 
 	handler.OwnerKind = config.OwnerKind
